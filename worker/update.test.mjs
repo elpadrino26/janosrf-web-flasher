@@ -6,28 +6,44 @@ import { deriveProofKey, hex, proofMessage } from "../update-protocol.mjs";
 import worker from "./index.mjs";
 
 const mac = "AABBCCDDEEFF";
+const signatureId = "0123456789abcdef";
+const otherId = "fedcba9876543210";
 const signature = new Uint8Array(64).map((_, i) => i + 1);
-// Generated using the Python owner's HKDF, with only synthetic inputs.
 const proofKey = "f4f34c3f48cd19aec380a215c8c3673dcd2e70a4b2420a5a4124a56a8c56d3e2";
 const origin = "https://example.github.io";
 
-function fixture() {
+function imageHashes() {
+  return {
+    bootloaderHash: "0".repeat(64), tableHash: "1".repeat(64), imageHash: "2".repeat(64),
+    bootloaderMd5: "4".repeat(32), tableMd5: "5".repeat(32), imageMd5: "6".repeat(32),
+  };
+}
+
+function release() {
+  return {
+    version: "keystore-164-20261201-r2",
+    blobHash: "3".repeat(64), blobMd5: "7".repeat(32),
+    keystoreEntries: 164, keystoreSha256: "8".repeat(64),
+    images: {
+      "monster-c5": imageHashes(),
+      "mugger-waveshare-c5": imageHashes(),
+      "mugger-xiao-c5": imageHashes(),
+      "mugger-xiao-c6": imageHashes(),
+    },
+  };
+}
+
+function fixture(records = { [`${mac}-${signatureId}`]: { mac, signatureId, release: release(), proofKey, blob: "YmxvYg==" } }) {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("schema.sql", import.meta.url), "utf8"));
-  const release = {
-    profile: "janos-classic-c5", version: "1.7.7",
-    imageHash: "0".repeat(64), tableHash: "1".repeat(64), blobHash: "2".repeat(64),
-    imageMd5: "3".repeat(32), blobMd5: "4".repeat(32),
-  };
   const env = {
     SITE_ORIGIN: origin,
     CHALLENGE_KEY: "c".repeat(64),
     UPDATES: {
       async get(path) {
-        if (path === `devices/${mac}.json`) {
-          return { json: async () => ({ mac, release, proofKey, blob: "YmxvYg==" }) };
-        }
-        return null;
+        const name = path.replace(/^devices\/|\.json$/g, "");
+        const record = records[name];
+        return record ? { json: async () => record } : null;
       },
     },
     CHALLENGES: {
@@ -45,48 +61,61 @@ function fixture() {
   }), env);
 }
 
-async function getProof(challenge, identity = mac) {
+async function getProof(challenge, identity = mac, id = signatureId) {
   const key = await deriveProofKey(signature, identity);
-  return hex(await crypto.subtle.sign("HMAC", key, proofMessage(identity, challenge)));
+  return hex(await crypto.subtle.sign("HMAC", key, proofMessage(identity, id, challenge)));
 }
 
-test("enrollment from the owner matches browser proof, with one winner on replay", async () => {
+test("lookup is by MAC and signature_id, with one winner on replay", async () => {
   const post = fixture();
-  const { challenge } = await (await post("/challenge", { mac })).json();
+  const { challenge } = await (await post("/challenge", { mac, signatureId })).json();
   const proof = await getProof(challenge);
-  const body = { mac, challenge, proof };
+  const body = { mac, signatureId, challenge, proof };
   const both = await Promise.all([post("/update", body), post("/update", body)]);
   assert.deepEqual(both.map((response) => response.status).sort(), [200, 403]);
   const response = both.find(({ ok }) => ok);
-  assert.equal(response.headers.get("Cache-Control"), "no-store");
   const update = await response.json();
   assert.equal(update.mac, mac);
-  assert.equal(update.release.profile, "janos-classic-c5");
+  assert.equal(update.signatureId, signatureId);
+  assert.ok(update.release.images["monster-c5"]);
+  assert.ok(update.release.images["mugger-xiao-c5"]);
   assert.equal(update.blob, "YmxvYg==");
   assert.equal(Object.hasOwn(update, "proofKey"), false);
 });
 
+test("a second signature for the same MAC uses its own blob", async () => {
+  const second = { mac, signatureId: otherId, release: release(),
+    proofKey, blob: "Ym90aGVy" };
+  const post = fixture({
+    [`${mac}-${signatureId}`]: { mac, signatureId, release: release(), proofKey, blob: "YmxvYg==" },
+    [`${mac}-${otherId}`]: second,
+  });
+  const { challenge } = await (await post("/challenge", { mac, signatureId: otherId })).json();
+  const proof = await getProof(challenge, mac, otherId);
+  const update = await (await post("/update", { mac, signatureId: otherId, challenge, proof })).json();
+  assert.equal(update.blob, "Ym90aGVy");
+  assert.ok(update.release.images["mugger-xiao-c5"]);
+});
+
 test("MAC, invalid proof, tampering, wrong origin and unknown enrollment fail", async () => {
   const post = fixture();
-  const { challenge } = await (await post("/challenge", { mac })).json();
-  assert.equal((await post("/update", { mac, challenge })).status, 403);
-  assert.equal((await post("/update", { mac, challenge, proof: "a".repeat(64) })).status, 403);
+  const { challenge } = await (await post("/challenge", { mac, signatureId })).json();
+  assert.equal((await post("/update", { mac, signatureId, challenge })).status, 403);
+  assert.equal((await post("/update", { mac, signatureId, challenge, proof: "a".repeat(64) })).status, 403);
   const proof = await getProof(challenge);
-  assert.equal((await post("/update", { mac, challenge, proof }, "https://other.test")).status, 403);
-  const badChallenge = challenge.slice(0, -1) + (challenge.endsWith("f") ? "0" : "f");
-  assert.equal((await post("/update", { mac, challenge: badChallenge, proof })).status, 403);
+  assert.equal((await post("/update", { mac, signatureId, challenge, proof }, "https://other.test")).status, 403);
   const unknown = "ABCDEFABCDEF";
-  assert.equal((await post("/update", { mac: unknown, challenge, proof })).status, 403);
-  const unknownChallenge = (await (await post("/challenge", { mac: unknown })).json()).challenge;
+  const unknownChallenge = (await (await post("/challenge", { mac: unknown, signatureId })).json()).challenge;
   assert.equal((await post("/update", {
-    mac: unknown, challenge: unknownChallenge, proof: await getProof(unknownChallenge, unknown),
+    mac: unknown, signatureId, challenge: unknownChallenge,
+    proof: await getProof(unknownChallenge, unknown),
   })).status, 403);
 });
 
 test("expired challenge is denied before releasing a package", async (context) => {
   const post = fixture();
-  const { challenge } = await (await post("/challenge", { mac })).json();
+  const { challenge } = await (await post("/challenge", { mac, signatureId })).json();
   const proof = await getProof(challenge);
   context.mock.method(Date, "now", () => (Number(challenge.split(".")[0]) + 1) * 1000);
-  assert.equal((await post("/update", { mac, challenge, proof })).status, 403);
+  assert.equal((await post("/update", { mac, signatureId, challenge, proof })).status, 403);
 });

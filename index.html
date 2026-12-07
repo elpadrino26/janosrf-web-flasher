@@ -29,7 +29,7 @@
                   radial-gradient(900px 500px at 100% 0%, #1a3a32 0%, transparent 50%),
                   var(--bg);
       color: var(--text);
-      line-height: w45;
+      line-height: 1.45;
     }
     main {
       max-width: 720px;
@@ -192,6 +192,29 @@
       color: var(--muted);
     }
     .params strong { color: var(--text); font-weight: 600; }
+    .kind {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.5rem;
+      margin: 0 0 0.9rem;
+    }
+    .kind label {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.7rem 0.5rem;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .kind[hidden] { display: none; }
+    .kind input { accent-color: var(--accent); }
+    .kind label:has(input:checked) {
+      border-color: var(--accent);
+      background: rgba(61, 156, 240, 0.12);
+    }
     .note {
       font-size: 0.85rem;
       color: var(--muted);
@@ -208,16 +231,41 @@
       font-size: 0.9rem;
     }
     .banner.visible { display: block; }
+    .notice {
+      background: rgba(240,180,41,0.12);
+      border: 1px solid var(--warn);
+      color: #f3d089;
+      border-radius: 8px;
+      padding: 0.7rem 1rem;
+      margin-bottom: 1rem;
+      font-size: 0.9rem;
+    }
+    #log {
+      display: none;
+      margin-top: 0.9rem;
+    }
+    #log.visible { display: block; }
   </style>
 </head>
 <body>
   <main>
     <h1>JanosRF Device Update</h1>
-    <p class="sub">Update your JanOS or Mugger device from desktop Chrome or Edge.</p>
+    <p class="sub">Desktop Chrome or Edge over HTTPS. Choose MonsterRF or Mugger, click <strong>Connect and flash</strong>, and select the USB port.</p>
+    <p class="notice">Flashing can take a few minutes. Keep the USB cable connected and this tab open until it finishes.</p>
     <section class="card">
-      <button id="update" type="button" disabled>Connect and update</button>
+      <div class="kind" role="radiogroup" aria-label="Board type">
+        <label><input type="radio" name="kind" value="monster"> MonsterRF</label>
+        <label><input type="radio" name="kind" value="mugger"> Mugger</label>
+      </div>
+      <div id="radio-kind" class="kind" role="radiogroup" aria-label="Radio module" hidden>
+        <label><input type="radio" name="radio" value="discrete"> Classical CC1101</label>
+        <label><input type="radio" name="radio" value="capa"> M5Stack CC1101-Cap</label>
+      </div>
+      <button id="update" type="button" disabled>Connect and flash</button>
       <p id="status" role="status" aria-live="polite">Loading updater…</p>
       <progress id="progress" max="100" value="0" hidden></progress>
+      <p id="boot-hint" class="note" hidden>Mugger: if the board requires it, enter BOOT mode — hold BOOT, tap RESET, release BOOT — before selecting the port.</p>
+      <pre id="log" aria-live="polite" aria-label="Flash log"></pre>
       <noscript>Enable JavaScript to update your device.</noscript>
     </section>
     <a href="./advanced.html">Manual flasher for JanOS ESP32-C5</a>

@@ -1,6 +1,7 @@
 name = "janos-update"
 main = "index.mjs"
 compatibility_date = "2026-11-28"
+account_id = "ed225eb1a5d4371ce2a007793b910a29"
 
 [vars]
 SITE_ORIGIN = "https://elpadrino26.github.io"
@@ -15,4 +16,23 @@ database_name = "janos-update-challenges"
 database_id = "REPLACE_WITH_D1_DATABASE_ID"
 
 [triggers]
+crons = ["*/15 * * * *"]
+
+[env.test]
+name = "janos-update-test"
+workers_dev = true
+
+[env.test.vars]
+SITE_ORIGIN = "https://janos-flasher-test.pages.dev"
+
+[[env.test.r2_buckets]]
+binding = "UPDATES"
+bucket_name = "janos-private-updates-test"
+
+[[env.test.d1_databases]]
+binding = "CHALLENGES"
+database_name = "janos-update-challenges-test"
+database_id = "68098fec-9fa4-4dd2-acbb-efcc8111fcac"
+
+[env.test.triggers]
 crons = ["*/15 * * * *"]

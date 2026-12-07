@@ -2,3 +2,5 @@
 .wrangler/
 .dev.vars*
 private-upload/
+node_modules/
+worker/node_modules/

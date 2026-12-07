@@ -51,91 +51,88 @@ Wgraj nowe pliki do katalogu `latest/` (te same nazwy) i wypchnij na `main`. Rę
 ## Managed updates for JanOS and Mugger
 
 The landing page detects the board after the user selects a serial port in
-desktop Chrome or Edge. It obtains an update for that MAC from a private
-Worker. The legacy ESP32-C5 installer is still available at
-`advanced.html`.
+desktop Chrome or Edge. It authorizes the board with a private Worker, then
+runs the same full-flash sequence as `universal_flasher.py`: bootloader,
+partition table, application slot(s) and `secrets`. Partition-table
+migrations stay a service operation. Mugger boards that need it show a BOOT
+mode hint. The legacy ESP32-C5 installer remains at `advanced.html`.
 
-The managed updater writes only the app slot(s) and the existing `secrets`
-partition. It requires the installed table to match the release table
-byte-for-byte, including the IDF padding. Use the manual recovery procedure
-for devices that need a partition-table or bootloader migration. The update
-can be retried via the same URL in BOOT mode if USB disconnects mid-write.
+Do not push this managed UI to `main` until the test Worker and hardware
+checks have passed. Production GitHub Pages stays on this URL.
 
 ### Owner workflow
 
-Keep `licenses.json`, original blobs, the plaintext keystore, private
-enrollments, and signing material out of this Pages repository. For each
-device, select one of these release profiles:
+Keep `licenses.json`, the plaintext keystore, private enrollments, and
+signing material out of this Pages repository. One CLI release feeds both
+the Python flasher and this page. Profiles match `universal_flasher.py`:
 
-| Profile | Controller and partition map |
+| Profile | Board |
 | --- | --- |
-| `janos-classic-c5` | Classic ESP32-C5, 8 MB with two OTA slots |
-| `janos-xiao-c5` | XIAO ESP32-C5, 8 MB with two OTA slots |
-| `mugger-minikit-c5` | MINI-KIT ESP32-C5, 4 MB factory |
-| `mugger-xiao-c5` | XIAO ESP32-C5, 4 MB factory |
+| `monster-c5` | Classic ESP32-C5, 8 MB OTA (16 MB physical with the 8 MB map is allowed) |
+| `mugger-waveshare-c5` | MINI-KIT ESP32-C5, 4 MB factory |
+| `mugger-xiao-c5` | XIAO ESP32-C5, 8 MB physical with the Mugger factory map |
 | `mugger-xiao-c6` | XIAO ESP32-C6, 4 MB factory |
 
-Use a release built and tested for the physical board. The app header and
-partition table identify the chip and flash layout. The enrollment selects
-the board's wiring profile when several boards share a chip and layout.
-From the JanOS library's `tools/licensing` directory, make an enrollment:
+From the JanOS library's `tools/licensing` directory:
 
 ```sh
-python3 export_web_update.py --mac AABBCCDDEEFF --profile janos-classic-c5 \
-  --version 1.7.7-r1 --app /path/to/projectZero.bin \
-  --partition-table /path/to/partition-table.bin --plaintext keystore_plaintext.bin \
-  --licenses licenses.json --previous /path/to/known-working/AABBCCDDEEFF.bin \
-  --out-dir /path/outside/pages/private-upload
+python3 import_web_release.py \
+  --release releases/keystore-164-20261201-r2 \
+  --licenses licenses.json \
+  --device-records device-records \
+  --profile-map profiles.json \
+  --pages-out /path/to/janosrf-web-flasher \
+  --records-out /path/outside/pages/private-upload
 ```
 
-If the license copy is stale, substitute `--port <serial-port>` for
-`--licenses` and `--previous` on a board you can connect locally. Replace
-`AABBCCDDEEFF` with the board's actual base MAC. The exporter validates
-the prior blob or reads eFuse and generates a fresh blob. It makes a
-separate authentication key and emits only the metadata, authentication key
-and encrypted blob in the private record. Never upload a record to Pages.
+The importer copies `releases/<version>/<profile>/{bootloader,partition-table,app}.bin`
+for Pages. Private JSON records are keyed `MAC-signature_id` and go to R2,
+never to Pages. Entries and candidate blobs without license material or a
+profile assignment are reported and skipped. For an ambiguous C5 8 MB board,
+set the profile in `--profile-map` or `--default-profile`; otherwise the
+record is not published and the page will refuse to write.
+
+```sh
+wrangler r2 object put janos-private-updates-test/devices/AABBCCDDEEFF-829bd81880d1e89d.json \
+  --remote --file /path/outside/pages/private-upload/AABBCCDDEEFF-829bd81880d1e89d.json
+```
+
+Or pass `--upload --bucket janos-private-updates-test` to the importer.
 
 ### Backend setup
 
-From `worker/`, with an authenticated Cloudflare Wrangler CLI:
+Create **one** Cloudflare account (the license owner). Enable R2 (a payment
+method is required; usage stays inside the free allowance). Test resources
+use the `-test` suffix so they cannot overwrite production.
 
 ```sh
-wrangler r2 bucket create janos-private-updates
-wrangler d1 create janos-update-challenges
-# Set the returned database ID in wrangler.toml, then:
-wrangler d1 execute janos-update-challenges --remote --file schema.sql
-openssl rand -hex 32 | wrangler secret put CHALLENGE_KEY
-wrangler deploy
+cd worker
+sh setup-test.sh
+# After pasting the test D1 id into wrangler.toml:
+wrangler d1 execute janos-update-challenges-test --env test --remote --file schema.sql
+openssl rand -hex 32 | wrangler secret put CHALLENGE_KEY --env test
+wrangler deploy --env test
 ```
 
-Keep R2 public access disabled. If deploying Pages at a different origin,
-update `SITE_ORIGIN` in the Worker configuration before deploying. Keep the
-Worker's audit, request-body capture and client telemetry free of eFuse bytes,
-proofs and enrollment payloads.
+Keep R2 public access disabled. Set `[env.test.vars] SITE_ORIGIN` to the
+test Pages origin (`https://janos-flasher-test.pages.dev`). Set `updateApi`
+in `update-config.mjs` to the test Worker HTTPS origin while testing. After
+hardware sign-off, deploy production (`janos-update`,
+`janos-private-updates`, `janos-update-challenges`) with
+`SITE_ORIGIN = https://elpadrino26.github.io` and only then push this
+frontend to `main`.
 
-With the release app staged at
-`releases/<profile>/<version>/app.bin`, use that exact file in the exporter,
-then upload the private record:
-
-```sh
-wrangler r2 object put janos-private-updates/devices/AABBCCDDEEFF.json \
-  --remote --file /path/outside/pages/private-upload/AABBCCDDEEFF.json
-```
-
-Set `updateApi` in `update-config.mjs` to the deployed HTTPS Worker origin.
-Verify a device for each enrolled profile before publishing. Check boot and
-the keystore log, preserved user data, wrong-board and wrong-layout rejection,
-and retry after a USB disconnection. Run the local simulated tests with
-`node --experimental-vm-modules --test worker/update.test.mjs device-update.test.mjs`
-using Node 24. The browser uses the locally vendored npm distribution of Espressif `esptool-js@0.7.1`.
+Run the local simulated tests with
+`node --experimental-vm-modules --test worker/update.test.mjs device-update.test.mjs`.
+The browser uses the locally vendored npm distribution of Espressif `esptool-js@0.7.1`.
 
 ### Protocol
 
-The browser sends the normalized base MAC to `POST /challenge`. It then
-proves access to the existing per-device license using a domain-separated
-HMAC in `POST /update`. The challenge expires after two minutes and D1
-atomically rejects reuse. The Worker returns the image version and digests
-and the device's encrypted blob after a valid proof. CORS restricts browser
+The browser sends the base MAC and `signatureId` (`sha256(r||s)[:16]`) to
+`POST /challenge`. It then proves possession of the eFuse license with a
+domain-separated HMAC in `POST /update`. The Worker loads
+`devices/{MAC}-{signatureId}.json` from private R2. The challenge expires
+after two minutes and D1 atomically rejects reuse. CORS restricts browser
 access to the configured origin. Device authorization comes from the proof.
 The proof demonstrates access to the existing license material, which is
 readable on provisioned devices. It is not hardware-backed attestation.
