@@ -100,30 +100,29 @@ Chrome albo Edge. Web Serial. Port musi być wolny (zamknięty monitor CLI).
 
    SHA-256 musi zgadzać się z JSON-em Workera. Blob JNS1 odszyfrowany kluczem HKDF z podpisu eFuse (`janos-secrets-v1`). W środku keystore `KATK`.
 8. **Zapis.** Najpierw bootloader, tablica, na Monsterze otadata `0xFF`, sloty aplikacji — kompresja włączona. Potem secrets osobnym `writeFlash` z `compress: false` (nieskompresowany blob wyłączyłby kompresję kolejnych plików w tym samym wywołaniu). MD5 zakresów. Od tego momentu błąd konsoli jest miękki: zapis jest już `verified`.
-9. **Reset sprzętowy.** `chip.usesUsbJtagSerial()` czyta `UARTDEV_BUF_NO`. Prawda → `UsbJtagSerialReset` (sekwencja DTR/RTS, którą wewnętrzny USB-JTAG traktuje jako reset). Fałsz → `after("hard_reset")`, czyli RTS. Samo `setRTS(false)` na natywnym USB-JTAG nic nie robi. Potem `transport.disconnect()`.
+9. **Reset sprzętowy.** Monster C5 zwalnia DTR/IO0 i uzbraja LP WDT przez `writeReg`, zgodnie z esptool Python: klucz `0x50D83AA1` do `0x600B1C18`, timeout `2000` do `0x600B1C04`, konfiguracja `0xD0000102` do `0x600B1C00`, a następnie blokada rejestru. Bundlowany esptool-js nie implementuje `watchdogReset` dla C5. Gdy przygotowanie WDT zawiedzie przed uzbrojeniem, flasher próbuje impulsu RTS/EN. Mugger zachowuje reset USB-Serial/JTAG albo impuls RTS/EN, zależnie od interfejsu. Rozłączenie USB podczas resetu jest dopuszczalne. Potem zamknij transport i ponawiaj otwarcie konsoli 115200.
 10. **Konsola 115200** — osobna sesja, jeden czytnik na cały czas trwania komend. Opis niżej.
 
-Gdy zapis przeszedł, a konsola nie, strona pokazuje: `Write verified. Restart the board to finish the running check.`
+Gdy zapis przeszedł, ale automatycznego restartu lub odpowiedzi konsoli nie potwierdzono, strona pokazuje: `Write verified. Automatic restart or running check could not be confirmed. Restart the board and check its console.`
 
 ### Komendy UART po flashu (to, co jest w kodzie teraz)
 
 Jedna pętla `reader.read()` składa bufor. Krótkie, osobne czytniki gubią odpowiedź.
 
-**Mugger** nie ma komendy `reboot` (`Unrecognized command`).
+**Mugger** nie ma komendy `reboot` (`Unrecognized command`). Konsola jest otwierana ze zwolnionymi DTR i RTS. Odpowiedzi są składane z kolejnych fragmentów Web Serial; warunek `mode=Idle` jest oceniany dopiero po całym wierszu. Mugger standardowo nadaje ostatni sygnał po starcie, więc początkowe `mode=Transmit` nie jest błędem.
 
 1. Otwórz port, od razu załóż reader.
-2. Pusta linia, czekaj na prompt `mugger>`.
-3. `subghz_status`.
-4. W odpowiedzi musi być `[SUBGHZ_STATUS]` i `mode=Idle`. `freq`, `keys` i `rssi` są ignorowane.
+2. Ponawiaj pustą linię, aż pojawi się prompt `mugger>` (komenda wysłana podczas bootu może zginąć).
+3. Ponawiaj `subghz_status` co 500 ms w tej samej sesji, gdy tryb to `Transmit`, najwyżej 10 s lub do ogólnego limitu kontroli. Nie zamykaj i nie otwieraj ponownie portu podczas tego nadawania — USB-Serial/JTAG może wtedy zresetować płytkę.
+4. Sukces wymaga `[SUBGHZ_STATUS] mode=Idle`; `freq`, `keys` i `rssi` są ignorowane. Po upływie limitu lub innym trybie zakończ kontrolę bez kolejnego połączenia.
 
 **Monster**
 
-1. `reboot`. Firmware pisze `Restart...` i robi `esp_restart`.
-2. Trzymaj ten sam port i czytaj log, aż pojawi się `BOARD READY`. Boot ze SD trwa dłużej niż kilka sekund. Zamknięcie portu w trakcie gubi log i odpowiedź.
-3. `set_radio discrete` albo `set_radio capa`. Czekaj na `[RADIO] END`, żeby nie wciąć się w odpowiedź. Nazwa modułu nie jest sprawdzana.
-4. `subghz_status` i ten sam warunek `mode=Idle`.
+1. Po resecie ponawiaj `get_radio`, aż przyjdzie `[RADIO] module=...` i `[RADIO] END`. Sam log `BOARD READY` mógł zginąć podczas ponownego otwierania portu.
+2. `set_radio discrete` albo `set_radio capa`. Czekaj na nowe `[RADIO] END`, odrzuć `[RADIO] failed`, potem potwierdź wybrany moduł przez `get_radio`.
+3. `subghz_status` i ten sam warunek `mode=Idle`.
 
-Web **nie** woła `subghz_selftest` ani `get_radio` po zapisie. Te komendy są w Pythonie.
+Web **nie** woła `subghz_selftest` po zapisie. Python dodatkowo sprawdza liczbę kluczy KeeLoq.
 
 ---
 
@@ -271,8 +270,8 @@ Python **nie** wysyła `reboot` ani `subghz_status`. Reset po zapisie robi espto
 | Skąd firmware | Pages + blob z Workera | katalog `--release` |
 | Baud zapisu | 460800, sam spadek do 115200 | Monster: 115200, 460800 tylko `--flash-baud 460800` po udanej próbie tablicy. Mugger: 460800 |
 | Odczyt tablicy na Muggerze | pominięty (wiszący FLASH_READ w esptool-js) | normalny `read-flash` esptoola |
-| Reset po zapisie | USB-JTAG albo RTS, potem komendy | watchdog (C5) albo hard reset (C6) |
-| Monster po starcie | `reboot`, czekaj na `BOARD READY`, `set_radio`, `subghz_status` | `set_radio` + `get_radio` + `subghz_selftest` |
+| Reset po zapisie | Monster C5: LP WDT, Mugger: USB-JTAG albo RTS/EN; potem komendy | watchdog (C5) albo hard reset (C6) |
+| Monster po starcie | ponawiaj `get_radio`, `set_radio`, potwierdź `get_radio`, `subghz_status` | `set_radio` + `get_radio` + `subghz_selftest` |
 | Mugger po starcie | prompt `mugger>`, tylko `subghz_status` | tylko `subghz_selftest` |
 | Warunek sukcesu konsoli | `[SUBGHZ_STATUS] mode=Idle` | selftest i liczba kluczy |
 | Backup / migracja | brak | jest |

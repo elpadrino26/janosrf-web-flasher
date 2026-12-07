@@ -121,7 +121,7 @@ NVS i stary secrets z chipa **nie idą przez Cloudflare**. Chrome ich też nie z
 6. Chrome liczy HMAC z podpisu chipa (`janos-web-update-auth-v1`) i woła `POST /update`.
 7. Worker bierze `devices/<MAC>-<signatureId>.json` z R2. Brak rekordu albo zły proof → znowu `Not a Lab5 board?`
 8. Chrome ściąga trzy biny z Pages dla wybranego profilu, sprawdza SHA-256 z JSON-a Workera, odszyfrowuje blob secrets kluczem z eFuse.
-9. Zapis: bootloader, tablica, na Monsterze kasowanie otadata, sloty aplikacji, nowy blob secrets. Potem MD5, reset, selftest.
+9. Zapis: bootloader, tablica, na Monsterze kasowanie otadata, sloty aplikacji, nowy blob secrets. Potem MD5, reset i sprawdzenie konsoli (`subghz_status`, `mode=Idle`; na Monsterze również `set_radio` i `get_radio`).
 
 Jeśli na chipie jest już tablica monster, a user kliknął Mugger (albo odwrotnie), flash jest wstrzymany. Migracja layoutu to operacja serwisowa, nie ta strona.
 

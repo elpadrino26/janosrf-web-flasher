@@ -64,7 +64,11 @@ function boardNameBytes(name) {
 async function fixture({
   profileName, chip, flashSize = "8MB", layout = "monster", board = "MONSTER-C5-1",
   wrongImage = false, interrupted = false, layoutMismatch = false, skipConsole = false,
-  unauthorized = false, hangRead = false, radio = "capa",
+  unauthorized = false, hangRead = false, radio = "capa", splitStatus = false,
+  bootProbes = 0, reconnectFailures = 0, radioFailure = false,
+  resetDisconnect = false, watchdogFailAt = null, watchdogDisconnect = false,
+  watchdogDisconnectAtTrigger = false,
+  rtsBoots = false, statusModes = ["Idle"], consoleTimeout = null,
 }) {
   const table = partitionTable(layoutMismatch ? "mugger" : layout);
   const releaseTable = partitionTable(layout);
@@ -105,6 +109,13 @@ async function fixture({
   let writes = [];
   let flashReads = [];
   let resets = [];
+  let watchdogWrites = [];
+  let transportSignals = [];
+  let consoleSignals = [];
+  let logLines = [];
+  let running = true;
+  let consoleOpens = 0;
+  let statusQueries = 0;
   const base = chip === "ESP32-C5" ? 0x600b4800 : 0x600b0800;
   const sigId = (await crypto.subtle.digest("SHA-256", signature));
   const signatureId = hex(sigId).slice(0, 16);
@@ -153,13 +164,20 @@ async function fixture({
   });
   class Transport {
     async read() { return new Uint8Array(16); }
-    async setRTS() {}
-    async setDTR() {}
+    async setRTS(value) {
+      transportSignals.push(["RTS", value]);
+      if (!value && rtsBoots && writes.length) running = true;
+    }
+    async setDTR(value) { transportSignals.push(["DTR", value]); }
     async disconnect() {}
   }
   class UsbJtagSerialReset {
     constructor(transport) { this.transport = transport; }
-    async reset() { resets.push("usb_jtag"); }
+    async reset() {
+      resets.push("usb_jtag");
+      running = true;
+      if (resetDisconnect) throw new Error("USB disconnected during reset");
+    }
   }
   const usbJtag = (chip === "ESP32-C5" || chip === "ESP32-C6") && firmwareKind === "mugger";
   class ESPLoader {
@@ -196,7 +214,22 @@ async function fixture({
     async writeFlash({ fileArray, eraseAll, compress }) {
       assert.equal(eraseAll, false);
       writes.push({ compress, addresses: fileArray.map((file) => file.address) });
+      running = false;
       if (interrupted) throw new Error("Device disconnected");
+    }
+    async writeReg(address, value) {
+      watchdogWrites.push([address, value]);
+      if (address === watchdogFailAt) throw new Error("WDT register write failed");
+      if (address === 0x600b1c00 && value === 0xd0000102) {
+        resets.push("watchdog");
+        running = true;
+        if (watchdogDisconnectAtTrigger) {
+          throw new Error("USB disconnected on watchdog trigger");
+        }
+      }
+      if (watchdogDisconnect && address === 0x600b1c18 && value === 0 && writes.length) {
+        throw new Error("USB disconnected during watchdog reset");
+      }
     }
     async flashMd5sum(address, length) {
       const image = address === 0x1a000 || address === 0x18000 ? padded
@@ -221,7 +254,6 @@ async function fixture({
   await mod.link((file) => file === "./esptool.bundle.mjs" ? esptool : source(file));
   await mod.evaluate();
 
-  const statusLine = "[SUBGHZ_STATUS] mode=Idle freq=433.92 keys=0 rssi=-128\n";
   // Command-driven console: each written command queues the matching reply,
   // mirroring a streaming serial port (the firmware answers on demand).
   const consoleWrites = [];
@@ -233,15 +265,34 @@ async function fixture({
     else queue.push(bytes);
   };
   const respond = (cmd) => {
-    if (cmd === "get_radio") emit(`BOARD READY\n[RADIO] module=${radio} cs=1 [RADIO] END\n`);
+    // Flashing leaves the mock in the ROM/stub until a reset actually runs.
+    if (writes.length && !running) return;
+    if (writes.length && bootProbes > 0) { bootProbes--; return; }
+    if (cmd === "get_radio") emit(`[RADIO] module=${radio} cs=1\n[RADIO] END\n`);
     else if (cmd === "download") emit("Rebooting into download mode\n");
-    else if (cmd === "reboot") emit("Restart...\nBOARD READY\n");
-    else if (cmd === "") emit(firmwareKind === "mugger" ? "mugger>\n" : "> \n");
-    else if (cmd.startsWith("set_radio")) emit(`[RADIO] module=${radio} [RADIO] END\n`);
-    else if (cmd === "subghz_status") { if (!skipConsole) emit(statusLine); }
+    else if (cmd === "") emit(firmwareKind === "mugger" ? "mugger>" : "> ");
+    else if (cmd.startsWith("set_radio")) {
+      emit(radioFailure ? "[RADIO] failed (ESP_FAIL)\n[RADIO] END\n"
+        : `[RADIO] module=${radio} cs=1\n[RADIO] END\n`);
+    } else if (cmd === "subghz_status" && !skipConsole) {
+      const mode = statusModes[Math.min(statusQueries++, statusModes.length - 1)];
+      const reply = `[SUBGHZ_STATUS] mode=${mode} freq=433.92 keys=0 rssi=-128\n`;
+      if (splitStatus) {
+        emit("[SUBGHZ_STATUS]");
+        setTimeout(() => emit(reply.slice("[SUBGHZ_STATUS]".length)), 80);
+      } else emit(reply);
+    }
   };
   const port = {
-    async open() {}, async close() {},
+    async open() {
+      if (writes.length) consoleOpens++;
+      if (writes.length && reconnectFailures > 0) {
+        reconnectFailures--;
+        throw new Error("USB device not enumerated yet");
+      }
+    },
+    async close() {},
+    async setSignals(signals) { consoleSignals.push(signals); },
     writable: { getWriter: () => ({
       write: async (data) => {
         consoleWrites.push(decoder.decode(data));
@@ -261,17 +312,24 @@ async function fixture({
   return {
     firmwareKind,
     run: () => mod.namespace.runUpdate(port, updateApi, () => {}, {
-      firmwareKind, consoleTimeout: skipConsole ? 20 : 2000,
+      firmwareKind, consoleTimeout: consoleTimeout ?? (skipConsole ? 20 : radioFailure ? 250 : 4000),
       radio: firmwareKind === "monster" ? radio : undefined,
+      log: (line) => logLines.push(line),
     }),
     writes: () => writes,
     flashReads: () => flashReads,
     resets: () => resets,
+    watchdogWrites: () => watchdogWrites,
     consoleWrites: () => consoleWrites,
+    consoleOpens: () => consoleOpens,
+    statusQueries: () => statusQueries,
+    transportSignals: () => transportSignals,
+    consoleSignals: () => consoleSignals,
+    logs: () => logLines,
   };
 }
 
-test("Monster writes bootloader, table, otadata, both OTA slots and secrets at 115200", async () => {
+test("Monster watchdog boots firmware even when RTS has no effect", async () => {
   const f = await fixture({ profileName: "monster-c5", chip: "ESP32-C5" });
   const result = await f.run();
   assert.equal(result.verified, true);
@@ -281,11 +339,54 @@ test("Monster writes bootloader, table, otadata, both OTA slots and secrets at 1
   assert.equal(JSON.stringify(f.writes()[1].addresses), JSON.stringify([0x1a000]));
   assert.equal(f.writes()[1].compress, false);
   assert.deepEqual(f.flashReads(), [0x10000]);
-  assert.deepEqual(f.resets(), ["hard_reset"]);
+  assert.deepEqual(f.resets(), ["watchdog"]);
+  assert.deepEqual(f.watchdogWrites(), [
+    [0x600b1c18, 0x50d83aa1], [0x600b1c04, 2000],
+    [0x600b1c00, 0xd0000102], [0x600b1c18, 0],
+  ]);
+  assert.deepEqual(f.transportSignals(), [["DTR", false]]);
+  assert.ok(f.consoleSignals().every((signals) =>
+    signals.dataTerminalReady === false && signals.requestToSend === false));
   const commands = f.consoleWrites().map((line) => line.trim());
-  assert.ok(commands.indexOf("reboot") >= 0);
-  assert.ok(commands.indexOf("reboot") < commands.indexOf("set_radio capa"));
+  assert.equal(commands.includes("reboot"), false);
+  assert.ok(commands.indexOf("get_radio") < commands.indexOf("set_radio capa"));
   assert.ok(commands.indexOf("set_radio capa") < commands.indexOf("subghz_status"));
+});
+
+test("Monster falls back to EN if watchdog setup fails before arming", async () => {
+  const f = await fixture({
+    profileName: "monster-c5", chip: "ESP32-C5", watchdogFailAt: 0x600b1c04,
+    rtsBoots: true,
+  });
+  const result = await f.run();
+  assert.equal(result.consoleConfirmed, true);
+  assert.deepEqual(f.resets(), []);
+  assert.deepEqual(f.transportSignals(),
+    [["DTR", false], ["DTR", false], ["RTS", true], ["RTS", false]]);
+  assert.ok(f.logs().some((line) => line.includes("Watchdog setup failed")));
+});
+
+test("Monster checks console when USB disconnects after watchdog is armed", async () => {
+  const f = await fixture({
+    profileName: "monster-c5", chip: "ESP32-C5", watchdogDisconnect: true,
+    reconnectFailures: 1,
+  });
+  const result = await f.run();
+  assert.equal(result.consoleConfirmed, true);
+  assert.deepEqual(f.resets(), ["watchdog"]);
+  assert.deepEqual(f.transportSignals(), [["DTR", false]]);
+  assert.ok(f.logs().some((line) => line.includes("Watchdog armed; waiting for the console")));
+});
+
+test("Monster does not pulse EN if the watchdog trigger disconnects USB", async () => {
+  const f = await fixture({
+    profileName: "monster-c5", chip: "ESP32-C5", watchdogDisconnectAtTrigger: true,
+  });
+  const result = await f.run();
+  assert.equal(result.consoleConfirmed, true);
+  assert.deepEqual(f.resets(), ["watchdog"]);
+  assert.deepEqual(f.transportSignals(), [["DTR", false]]);
+  assert.ok(f.logs().some((line) => line.includes("Watchdog trigger attempted")));
 });
 
 test("Monster with the Classical CC1101 option sends set_radio discrete", async () => {
@@ -295,6 +396,25 @@ test("Monster with the Classical CC1101 option sends set_radio discrete", async 
   assert.equal(result.consoleConfirmed, true);
   assert.equal(f.consoleWrites().some((line) => line.includes("set_radio discrete")), true);
   assert.equal(f.consoleWrites().some((line) => line.includes("subghz_status")), true);
+});
+
+test("Monster waits through a lost boot probe and a USB reconnect", async () => {
+  const f = await fixture({
+    profileName: "monster-c5", chip: "ESP32-C5", bootProbes: 1,
+    reconnectFailures: 1,
+  });
+  const result = await f.run();
+  assert.equal(result.consoleConfirmed, true);
+  assert.ok(f.consoleWrites().filter((line) => line.trim() === "get_radio").length >= 3);
+  assert.ok(f.logs().some((line) => line.includes("USB device not enumerated yet")));
+});
+
+test("Monster rejects set_radio failure even if firmware prints RADIO END", async () => {
+  const f = await fixture({ profileName: "monster-c5", chip: "ESP32-C5", radioFailure: true });
+  const result = await f.run();
+  assert.equal(result.verified, true);
+  assert.equal(result.consoleConfirmed, false);
+  assert.ok(f.logs().some((line) => line.includes("set_radio failed")));
 });
 
 test("Mugger C6 writes C6 bootloader, factory app and secrets at 0x18000", async () => {
@@ -315,6 +435,53 @@ test("Mugger C6 writes C6 bootloader, factory app and secrets at 0x18000", async
   assert.ok(commands.includes("subghz_status"));
 });
 
+test("Mugger waits for a delayed prompt and a split status line", async () => {
+  const f = await fixture({
+    profileName: "mugger-xiao-c5", chip: "ESP32-C5", flashSize: "8MB",
+    layout: "mugger", bootProbes: 1, splitStatus: true,
+  });
+  const result = await f.run();
+  assert.equal(result.consoleConfirmed, true);
+  assert.ok(f.consoleWrites().filter((line) => line.trim() === "").length >= 2);
+  assert.ok(f.logs().some((line) => line.includes("[SUBGHZ_STATUS] mode=Idle")));
+});
+
+test("Mugger waits for startup transmit to finish without reopening USB", async () => {
+  const f = await fixture({
+    profileName: "mugger-waveshare-c5", chip: "ESP32-C5", flashSize: "4MB",
+    layout: "mugger", statusModes: ["Transmit", "Transmit", "Idle"],
+  });
+  const result = await f.run();
+  assert.equal(result.consoleConfirmed, true);
+  assert.equal(f.consoleOpens(), 1);
+  assert.equal(f.statusQueries(), 3);
+  assert.ok(f.logs().some((line) => line.includes("mode=Transmit")));
+});
+
+test("Mugger with persistent transmit stops checking without reopening USB", async () => {
+  const f = await fixture({
+    profileName: "mugger-waveshare-c5", chip: "ESP32-C5", flashSize: "4MB",
+    layout: "mugger", statusModes: ["Transmit"], consoleTimeout: 150,
+  });
+  const result = await f.run();
+  assert.equal(result.verified, true);
+  assert.equal(result.consoleConfirmed, false);
+  assert.equal(f.consoleOpens(), 1);
+  assert.ok(f.statusQueries() > 1);
+  assert.ok(f.logs().some((line) => line.includes("remained Transmit")));
+});
+
+test("Mugger checks firmware after USB disconnects during reset", async () => {
+  const f = await fixture({
+    profileName: "mugger-waveshare-c5", chip: "ESP32-C5", flashSize: "4MB",
+    layout: "mugger", resetDisconnect: true, reconnectFailures: 1,
+  });
+  const result = await f.run();
+  assert.equal(result.consoleConfirmed, true);
+  assert.deepEqual(f.resets(), ["usb_jtag"]);
+  assert.ok(f.logs().some((line) => line.includes("USB disconnected during reset")));
+});
+
 test("unauthorized update is reported as a board check, not a license denial", async () => {
   const f = await fixture({ profileName: "monster-c5", chip: "ESP32-C5", unauthorized: true });
   await assert.rejects(f.run(), /Not a Lab5 board\?/);
@@ -332,7 +499,7 @@ test("wrong firmware hash or mismatched partition layout aborts without writing"
   assert.deepEqual(layout.writes(), []);
 });
 
-test("verified write without console becomes a restart instruction", async () => {
+test("verified write without console leaves the running check unconfirmed", async () => {
   const f = await fixture({
     profileName: "mugger-xiao-c5", chip: "ESP32-C5", flashSize: "8MB",
     layout: "mugger", board: "XIAO-C5-1", skipConsole: true,

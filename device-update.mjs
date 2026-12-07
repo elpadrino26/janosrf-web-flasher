@@ -156,22 +156,56 @@ async function enterMonsterDownload(port) {
   }
 }
 
+async function pulseEn(transport) {
+  await transport.setDTR(false);
+  await transport.setRTS(true);
+  await sleep(100);
+  await transport.setRTS(false);
+}
+
+async function resetMonsterC5(loader, transport, log) {
+  // Match esptool Python's ESP32-C5 watchdog reset. The bundled esptool-js
+  // watchdogReset method is not implemented for this chip.
+  await transport.setDTR(false); // Release IO0 before either reset path.
+  let triggerAttempted = false;
+  let armed = false;
+  try {
+    await loader.writeReg(0x600b1c18, 0x50d83aa1); // LP WDT unlock
+    await loader.writeReg(0x600b1c04, 2000);       // timeout
+    triggerAttempted = true;
+    await loader.writeReg(0x600b1c00, 0xd0000102); // system reset
+    armed = true;
+    await loader.writeReg(0x600b1c18, 0);          // lock
+    await sleep(500);
+  } catch (error) {
+    if (triggerAttempted) {
+      // The board can reset before acknowledging the trigger or final lock.
+      log((armed ? "Watchdog armed" : "Watchdog trigger attempted") +
+        "; waiting for the console after serial error: " + (error.message || error));
+      return;
+    }
+    log("Watchdog setup failed; trying EN reset: " + (error.message || error));
+    await pulseEn(transport);
+  }
+}
+
 async function verifyRunning(port, profile, expectedRadio, timeout = 60000, log = () => {}) {
   const deadline = Date.now() + timeout;
   const monster = profile.firmware === "monster";
-  // Mugger's console has no `reboot` (it answers "Unrecognized command").
-  // Monster does: `reboot`, wait until `BOARD READY`, then `set_radio`,
-  // then `subghz_status`. One read loop stays open for the whole exchange
-  // so the reply is not lost across a close/reopen.
   let announced = false;
   while (Date.now() < deadline) {
     let reader;
     let writer;
     let pump;
+    let buf = "";
+    let bufStart = 0;
+    let sawMuggerTransmit = false;
     try {
       await port.open({ baudRate: 115200 });
       if (port.setSignals) {
-        await port.setSignals({ dataTerminalReady: true, requestToSend: false }).catch(() => {});
+        // Keep IO0 and EN released on UART bridge boards. Asserting DTR here
+        // can put the board back into download mode during a reset.
+        await port.setSignals({ dataTerminalReady: false, requestToSend: false });
       }
     } catch (error) {
       log("Console not ready yet (" + (error.message || error) + "); waiting for the board to boot…");
@@ -180,9 +214,7 @@ async function verifyRunning(port, profile, expectedRadio, timeout = 60000, log 
       continue;
     }
     if (!announced) {
-      log(monster
-        ? "Console reopened; rebooting into the new firmware…"
-        : "Console reopened; querying the running firmware…");
+      log("Console reopened; waiting for the running firmware…");
       announced = true;
     }
     try {
@@ -190,7 +222,6 @@ async function verifyRunning(port, profile, expectedRadio, timeout = 60000, log 
       reader = port.readable.getReader();
       writer = port.writable.getWriter();
       const sessionDecoder = new TextDecoder();
-      let buf = "";
       let cursor = 0;
       let readErr = null;
       const drain = () => {
@@ -205,22 +236,32 @@ async function verifyRunning(port, profile, expectedRadio, timeout = 60000, log 
         try {
           for (;;) {
             const { value, done } = await reader.read();
-            if (done) break;
+            if (done) {
+              readErr = new Error("Console disconnected while waiting for firmware.");
+              break;
+            }
             if (!value || !value.length) continue;
             buf += sessionDecoder.decode(new Uint8Array(value), { stream: true });
             if (buf.length > 65536) {
               const drop = buf.length - 32768;
               buf = buf.slice(drop);
+              bufStart += drop;
               cursor = Math.max(0, cursor - drop);
             }
           }
         } catch (error) { readErr = error; }
       })();
-      const waitFor = async (marker, ms) => {
+      const waitFor = async (marker, ms, from, completeLine = false) => {
         const until = Math.min(Date.now() + ms, deadline);
         while (Date.now() < until) {
           drain();
-          if (buf.includes(marker)) return buf;
+          const start = Math.max(0, from - bufStart);
+          const index = buf.indexOf(marker, start);
+          if (index >= 0) {
+            if (!completeLine) return buf.slice(start);
+            const end = buf.indexOf("\n", index);
+            if (end >= 0) return buf.slice(start, end + 1);
+          }
           if (readErr) throw readErr;
           await sleep(50);
         }
@@ -229,35 +270,82 @@ async function verifyRunning(port, profile, expectedRadio, timeout = 60000, log 
       };
       const send = async (cmd) => {
         log("> " + cmd);
+        const from = bufStart + buf.length;
         await writer.write(encoder.encode(cmd + "\r\n"));
+        return from;
       };
       if (monster) {
-        await send("reboot");
-        log("Waiting for the board to boot…");
-        await waitFor("BOARD READY", 25000);
-        log("Board booted.");
+        // BOARD READY may have gone by before the port reopened. A completed
+        // get_radio reply proves the application console is actually running.
+        log("Waiting for the Monster console…");
+        for (;;) {
+          const from = await send("get_radio");
+          try {
+            const reply = await waitFor("[RADIO] END", 1800, from);
+            if (/\[RADIO\] module=(discrete|capa)\b/.test(reply)) break;
+          } catch (error) {
+            if (!String(error.message || error).startsWith('No "[RADIO] END"')) throw error;
+          }
+          if (Date.now() >= deadline) throw new Error("Monster console did not become ready.");
+        }
         if (expectedRadio) {
-          await send(`set_radio ${expectedRadio}`);
-          // Sync on the command finishing. The module name is not checked.
-          await waitFor("[RADIO] END", 8000);
+          const from = await send(`set_radio ${expectedRadio}`);
+          const reply = await waitFor("[RADIO] END", 8000, from);
+          if (reply.includes("[RADIO] failed")) throw new Error("set_radio failed: " + reply.trim().slice(-300));
+          const checkFrom = await send("get_radio");
+          const check = await waitFor("[RADIO] END", 8000, checkFrom);
+          if (!check.includes(`[RADIO] module=${expectedRadio} `)) {
+            throw new Error("Radio module did not match the selected setting.");
+          }
           log("Radio module set to " + expectedRadio + ".");
         }
       } else {
-        // The prompt is `mugger>` with no newline. A blank line reprints it
-        // once the console is up, including after the reset above.
+        // The prompt has no newline. Probe again if a command sent during
+        // boot was lost.
         log("Waiting for the console prompt…");
-        await writer.write(encoder.encode("\r\n"));
-        await waitFor("mugger>", 12000);
+        for (;;) {
+          const from = await send("");
+          try {
+            await waitFor("mugger>", 1800, from);
+            break;
+          } catch (error) {
+            if (!String(error.message || error).startsWith('No "mugger>"')) throw error;
+          }
+          if (Date.now() >= deadline) throw new Error("Mugger console did not become ready.");
+        }
       }
-      await send("subghz_status");
-      const statusOut = await waitFor("[SUBGHZ_STATUS]", 8000);
-      const statusLine = (statusOut.match(/\[SUBGHZ_STATUS\][^\r\n]*/) || [""])[0];
-      const statusMatch = statusLine.match(/mode=(\w+)/);
-      if (!statusMatch || statusMatch[1] !== "Idle") {
+      // Mugger transmits its last saved signal during startup. Keep this
+      // session open while it finishes: reopening USB-Serial/JTAG can reset it.
+      const statusUntil = monster ? deadline : Math.min(deadline, Date.now() + 10000);
+      for (;;) {
+        if (sawMuggerTransmit && Date.now() >= statusUntil) {
+          log("Check failed: SubGHz status remained Transmit after startup.");
+          return false;
+        }
+        const statusFrom = await send("subghz_status");
+        const statusOut = await waitFor("[SUBGHZ_STATUS]",
+          Math.min(8000, Math.max(1, statusUntil - Date.now())), statusFrom, true);
+        const statusLine = (statusOut.match(/\[SUBGHZ_STATUS\][^\r\n]*/) || [""])[0];
+        const mode = statusLine.match(/mode=(\w+)/)?.[1];
+        if (mode === "Idle") return true;
+        if (!monster) {
+          if (mode === "Transmit" && Date.now() < statusUntil) {
+            sawMuggerTransmit = true;
+            await sleep(Math.min(500, statusUntil - Date.now()));
+            continue;
+          }
+          log("Check failed: SubGHz status remained " + (mode || "unknown") +
+            " after startup.");
+          return false;
+        }
         throw new Error("SubGHz status did not report Idle after flash.");
       }
-      return true;
     } catch (error) {
+      if (buf.trim()) log("Last UART output: " + buf.slice(-500).trim());
+      if (sawMuggerTransmit) {
+        log("Check failed: " + (error.message || error));
+        return false;
+      }
       log("Check failed: " + (error.message || error) + " — retrying…");
       await sleep(1000);
     } finally {
@@ -440,19 +528,26 @@ export async function runUpdate(port, api, report, options = {}) {
     }
     verified = true;
     report("Restarting the board…", 92);
-    // Native USB-Serial/JTAG boards (Mugger on Waveshare/XIAO C5/C6) have no
-    // DTR/RTS wired to EN/IO0, so the classic hard_reset does nothing and the
-    // board stays in the stub. Use the JTAG reset sequence the internal
-    // peripheral understands. UART-bridge boards (Monster) keep hard_reset.
-    const usbJtag = await loader.chip.usesUsbJtagSerial(loader).catch(() => mugger);
-    if (usbJtag) {
-      logLine("Resetting via USB-Serial/JTAG…");
-      await new UsbJtagSerialReset(transport).reset();
-    } else {
-      logLine("Resetting via RTS pin…");
-      await loader.after("hard_reset");
+    try {
+      if (!mugger) {
+        logLine("Resetting Monster C5 via watchdog…");
+        await resetMonsterC5(loader, transport, logLine);
+      } else {
+        const usbJtag = await loader.chip.usesUsbJtagSerial(loader).catch(() => true);
+        if (usbJtag) {
+          logLine("Resetting via USB-Serial/JTAG…");
+          await new UsbJtagSerialReset(transport).reset();
+        } else {
+          logLine("Pulsing EN via RTS pin…");
+          await pulseEn(transport);
+        }
+      }
+    } catch (error) {
+      // USB can disappear while the reset takes effect. The console check
+      // below determines whether the application started.
+      logLine("Reset disconnected the port: " + (error.message || error));
     }
-    await transport.disconnect();
+    await transport.disconnect().catch(() => {});
     transport = null;
     const chosenRadio = mugger ? null : (options.radio || null);
     const consoleOk = await verifyRunning(port, profile, chosenRadio,
@@ -531,8 +626,8 @@ if (typeof document !== "undefined" && document.querySelector) {
       }, { firmwareKind, radio, log: appendLog });
       progress.value = 100;
       status.textContent = result.consoleConfirmed
-        ? "Update complete. The board started and self-test passed."
-        : "Write verified. Restart the board to finish the running check.";
+        ? "Update complete. The board started and the running check passed."
+        : "Write verified. Automatic restart or running check could not be confirmed. Restart the board and check its console.";
       appendLog(status.textContent);
     } catch (error) {
       progress.hidden = true;
