@@ -28,8 +28,8 @@ W Cloudflare logujesz się na konto **janosrf**, nie na GitHuba.
 | `/Users/jan/kod/janosrf-web-flasher` | Strona, Worker, testy. Nowe pliki są lokalnie, często jeszcze nie na `git push`. |
 | `/Users/jan/kod/thin/janos_subghz_lib/tools/licensing` | CLI `universal_flasher.py`, importer, wydanie firmware, `licenses.json`. |
 
-Importer: `tools/licensing/import_web_release.py`.
-Wydanie, z którego Pages dostało biny: `tools/licensing/releases/keystore-164-20261201-r2/`.
+Importer pełnych wydań: `tools/licensing/import_web_release.py`.
+Pierwotne wydanie: `tools/licensing/releases/keystore-164-20261201-r2/`. Aktualne wydanie testowej strony: `web-20261209-dce547521e13`, przygotowane przez [`publish_test_release.py`](publish_test_release.py).
 
 ---
 
@@ -84,9 +84,9 @@ Licencja na chipie **nie wybiera** Monster vs Mugger. To robi user na stronie. L
 Przeglądarka **nie** woła Workera po firmware. Ściąga je z Pages, z tego samego origin co strona:
 
 ```
-https://janos-flasher-test.pages.dev/releases/keystore-164-20261201-r2/<profil>/bootloader.bin
-https://janos-flasher-test.pages.dev/releases/keystore-164-20261201-r2/<profil>/partition-table.bin
-https://janos-flasher-test.pages.dev/releases/keystore-164-20261201-r2/<profil>/app.bin
+https://janos-flasher-test.pages.dev/releases/web-20261209-dce547521e13/<profil>/bootloader.bin
+https://janos-flasher-test.pages.dev/releases/web-20261209-dce547521e13/<profil>/partition-table.bin
+https://janos-flasher-test.pages.dev/releases/web-20261209-dce547521e13/<profil>/app.bin
 ```
 
 `app.bin` to opakowany **`projectZero.bin`** (Monster) albo **`mugger.bin`**. Na Pages nie ma nazwy `projectZero.bin`.
@@ -95,7 +95,7 @@ W dashboardzie: **Workers & Pages → `janos-flasher-test`**.
 
 Na dysku te same pliki:
 
-`/Users/jan/kod/thin/janos_subghz_lib/tools/licensing/releases/keystore-164-20261201-r2/images/<profil>/app.bin`
+`/Users/jan/kod/thin/janos_subghz_lib/tools/licensing/web_test_state/public-releases/web-20261209-dce547521e13/<profil>/app.bin`
 
 Blob secrets **nie** leży obok `app.bin`. Jest w R2, w JSON-ie płytki, i wraca tylko przez `POST /update` po HMAC.
 
@@ -121,7 +121,7 @@ NVS i stary secrets z chipa **nie idą przez Cloudflare**. Chrome ich też nie z
 6. Chrome liczy HMAC z podpisu chipa (`janos-web-update-auth-v1`) i woła `POST /update`.
 7. Worker bierze `devices/<MAC>-<signatureId>.json` z R2. Brak rekordu albo zły proof → znowu `Not a Lab5 board?`
 8. Chrome ściąga trzy biny z Pages dla wybranego profilu, sprawdza SHA-256 z JSON-a Workera, odszyfrowuje blob secrets kluczem z eFuse.
-9. Zapis: bootloader, tablica, na Monsterze kasowanie otadata, sloty aplikacji, nowy blob secrets. Potem MD5, reset i sprawdzenie konsoli (`subghz_status`, `mode=Idle`; na Monsterze również `set_radio` i `get_radio`).
+9. Zapis: bootloader, tablica, na Monsterze kasowanie otadata, sloty aplikacji, nowy blob secrets. Potem MD5, reset i sprawdzenie konsoli (`subghz_status`, `mode=Idle`; na Monsterze również `set_radio`, `get_radio` i `sd_status` z odpowiedzią `SD_OK`).
 
 Jeśli na chipie jest już tablica monster, a user kliknął Mugger (albo odwrotnie), flash jest wstrzymany. Migracja layoutu to operacja serwisowa, nie ta strona.
 
@@ -175,29 +175,24 @@ Karta pod R2 jest wymagana przez Cloudflare nawet na darmowym progu.
 
 ## Jak odświeżyć test (gdy zmieniasz kod)
 
+Aktualizacja binarek **MonsterRF i Mugger** odbywa się przez skrypt opisany w [`MONSTERRF_TEST_RELEASE.md`](MONSTERRF_TEST_RELEASE.md). Skrypt przygotowuje wydanie, Pages i rekordy R2.
+
 Z katalogu flashera, po `wrangler login` na koncie janosrf:
 
 ```sh
 # Worker (API)
 cd worker
 npx wrangler deploy --env test
+cd ..
 
-# Publiczna strona + biny: skopiuj HTML/JS i katalog releases/, potem
-npx wrangler pages deploy /tmp/janos-flasher-pages \
+# Sama zmiana kodu strony: użyj stagingu aktualnego wydania z kompletem releases/.
+STAGING=/Users/jan/kod/thin/janos_subghz_lib/tools/licensing/web_test_state/runs/web-20261209-dce547521e13/pages
+cp index.html advanced.html update-config.mjs update-protocol.mjs \
+  device-update.mjs esptool.bundle.mjs esptool.LICENSE "$STAGING/"
+npx wrangler pages deploy "$STAGING" \
   --project-name janos-flasher-test --commit-dirty=true
 ```
 
-Nowe płytki / nowe wydanie firmware:
-
-```sh
-cd /Users/jan/kod/thin/janos_subghz_lib/tools/licensing
-python3.13 import_web_release.py \
-  --release releases/keystore-164-20261201-r2 \
-  --licenses licenses.json \
-  --device-records /ścieżka/do/backupów-albo-device.json \
-  --records-out /tmp/janos-r2-all
-```
-
-Potem wrzuć JSON-y do R2 (`wrangler r2 object put janos-private-updates-test/devices/<plik> --remote --file …`) i ewentualnie skopiuj `images/` na Pages.
+Nowe binarki wszystkich czterech profili publikuj przez `python3.13 publish_test_release.py`. Nowe płytki i zmiana keystore wymagają osobnego pełnego wydania w `tools/licensing/`.
 
 Nie wypychaj managed UI na GitHub `main`, dopóki flash na sprzęcie nie jest zaakceptowany. Produkcja: najpierw Worker `janos-update` z `SITE_ORIGIN = https://elpadrino26.github.io`, dopiero potem push Pages.

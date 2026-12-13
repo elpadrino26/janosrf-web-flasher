@@ -69,6 +69,7 @@ async function fixture({
   resetDisconnect = false, watchdogFailAt = null, watchdogDisconnect = false,
   watchdogDisconnectAtTrigger = false,
   rtsBoots = false, statusModes = ["Idle"], consoleTimeout = null,
+  sdReply = "SD_OK", splitSd = false,
 }) {
   const table = partitionTable(layoutMismatch ? "mugger" : layout);
   const releaseTable = partitionTable(layout);
@@ -281,6 +282,12 @@ async function fixture({
         emit("[SUBGHZ_STATUS]");
         setTimeout(() => emit(reply.slice("[SUBGHZ_STATUS]".length)), 80);
       } else emit(reply);
+    } else if (cmd === "sd_status" && sdReply) {
+      const reply = `I (123) SD: ${sdReply}\n`;
+      if (splitSd) {
+        emit("I (123) SD: SD_");
+        setTimeout(() => emit(reply.slice("I (123) SD: SD_".length)), 80);
+      } else emit(reply);
     }
   };
   const port = {
@@ -351,6 +358,32 @@ test("Monster watchdog boots firmware even when RTS has no effect", async () => 
   assert.equal(commands.includes("reboot"), false);
   assert.ok(commands.indexOf("get_radio") < commands.indexOf("set_radio capa"));
   assert.ok(commands.indexOf("set_radio capa") < commands.indexOf("subghz_status"));
+  assert.ok(commands.indexOf("subghz_status") < commands.indexOf("sd_status"));
+});
+
+test("Monster accepts SD_OK split across serial reads", async () => {
+  const f = await fixture({ profileName: "monster-c5", chip: "ESP32-C5", splitSd: true });
+  const result = await f.run();
+  assert.equal(result.consoleConfirmed, true);
+  assert.ok(f.logs().some((line) => line.includes("SD_OK")));
+});
+
+test("Monster reports SD_NONE without declaring the running check successful", async () => {
+  const f = await fixture({ profileName: "monster-c5", chip: "ESP32-C5", sdReply: "SD_NONE" });
+  const result = await f.run();
+  assert.equal(result.verified, true);
+  assert.equal(result.consoleConfirmed, false);
+  assert.ok(f.logs().some((line) => line.includes("SD card reported SD_NONE")));
+});
+
+test("Monster rejects a missing SD reply", async () => {
+  const f = await fixture({
+    profileName: "monster-c5", chip: "ESP32-C5", sdReply: null, consoleTimeout: 250,
+  });
+  const result = await f.run();
+  assert.equal(result.verified, true);
+  assert.equal(result.consoleConfirmed, false);
+  assert.ok(f.logs().some((line) => line.includes('No "SD_" reply')));
 });
 
 test("Monster falls back to EN if watchdog setup fails before arming", async () => {
@@ -433,6 +466,7 @@ test("Mugger C6 writes C6 bootloader, factory app and secrets at 0x18000", async
   assert.equal(commands.includes("download"), false);
   assert.equal(commands.includes("reboot"), false);
   assert.ok(commands.includes("subghz_status"));
+  assert.equal(commands.includes("sd_status"), false);
 });
 
 test("Mugger waits for a delayed prompt and a split status line", async () => {

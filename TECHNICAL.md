@@ -27,6 +27,7 @@ Krótka mapa konta Cloudflare jest w [`CLOUDFLARE.md`](CLOUDFLARE.md). Ten plik 
 | `device-update.mjs` | Cały przebieg flasha w przeglądarce: ROM, Worker, zapis, reset, komendy UART |
 | `update-protocol.mjs` | Profile, offsety, ECDSA, HMAC, JNS1, wybór profilu |
 | `update-config.mjs` | `updateApi` — origin Workera. Teraz test: `https://janos-update-test.janosrf.workers.dev` |
+| `publish_test_release.py` | Publikacja czterech profili na testowych Pages i R2, z kontrolą hashy oraz kopią rekordów |
 | `esptool.bundle.mjs` | Vendored `esptool-js@0.7.1` (ESPLoader, Transport, UsbJtagSerialReset) |
 | `device-update.test.mjs` | Testy przebiegu flasha na atrapie portu |
 | `worker/index.mjs` | `POST /challenge` i `POST /update` |
@@ -51,7 +52,9 @@ node --experimental-vm-modules --test device-update.test.mjs worker/update.test.
 | `partner_tool.py` | esptool/espefuse: chip, MAC, eFuse |
 | `flash_layout.py` | Odczyt i klasyfikacja tablicy partycji |
 | `licenses.json` | Podpisy licencji. Zostaje na Macu |
-| `releases/keystore-164-20261201-r2/` | Aktualne wydanie: obrazy, bloby, `manifest.json` |
+| `releases/keystore-164-20261201-r2/` | Pierwotne pełne wydanie: obrazy, bloby, `manifest.json` |
+
+Aktualna wersja web testu to `web-20261209-dce547521e13`; kopia jej obrazów i rekordów jest w `tools/licensing/web_test_state/`.
 
 Plaintext keystore i `janos_priv.pem` nie wchodzą do repozytorium Pages ani do R2.
 
@@ -121,6 +124,7 @@ Jedna pętla `reader.read()` składa bufor. Krótkie, osobne czytniki gubią odp
 1. Po resecie ponawiaj `get_radio`, aż przyjdzie `[RADIO] module=...` i `[RADIO] END`. Sam log `BOARD READY` mógł zginąć podczas ponownego otwierania portu.
 2. `set_radio discrete` albo `set_radio capa`. Czekaj na nowe `[RADIO] END`, odrzuć `[RADIO] failed`, potem potwierdź wybrany moduł przez `get_radio`.
 3. `subghz_status` i ten sam warunek `mode=Idle`.
+4. Na końcu `sd_status`; sukces wymaga `SD_OK`. `SD_NONE` kończy kontrolę jako nieudaną.
 
 Web **nie** woła `subghz_selftest` po zapisie. Python dodatkowo sprawdza liczbę kluczy KeeLoq.
 
@@ -166,11 +170,10 @@ Gdy `whoami` jest na złym koncie, `npx wrangler logout`, potem `login` i w prze
 
 ### Tylko strona (HTML/JS)
 
-Katalog stagingowy `/tmp/janos-flasher-pages` musi już zawierać `releases/`. Skopiowanie samych skryptów na pusty katalog opublikuje stronę bez firmware.
+Katalog stagingowy aktualnego wydania (`tools/licensing/web_test_state/runs/web-20261209-dce547521e13/pages`) zawiera `releases/`. Skopiowanie samych skryptów na pusty katalog opublikuje stronę bez firmware.
 
 ```sh
-STAGING=/tmp/janos-flasher-pages
-mkdir -p "$STAGING"
+STAGING=/Users/jan/kod/thin/janos_subghz_lib/tools/licensing/web_test_state/runs/web-20261209-dce547521e13/pages
 cp index.html advanced.html update-config.mjs update-protocol.mjs \
    device-update.mjs esptool.bundle.mjs esptool.LICENSE "$STAGING/"
 npx wrangler pages deploy "$STAGING" \
@@ -188,26 +191,9 @@ npx wrangler deploy --env test
 
 Sekret `CHALLENGE_KEY` (64 hex) jest już ustawiony. Podmiana: `openssl rand -hex 32 | npx wrangler secret put CHALLENGE_KEY --env test`. Stare challenge od razu przestają pasować. Plaintextu w dashboardzie nie widać.
 
-### Nowe płytki albo nowe binarki
+### Nowe binarki na stronie testowej
 
-```sh
-cd /Users/jan/kod/thin/janos_subghz_lib/tools/licensing
-python3.13 import_web_release.py \
-  --release releases/keystore-164-20261201-r2 \
-  --licenses licenses.json \
-  --device-records /ścieżka/do/rekordów \
-  --records-out /tmp/janos-r2-all
-```
-
-JSON-y do R2, nie na Pages:
-
-```sh
-npx wrangler r2 object put \
-  janos-private-updates-test/devices/<MAC>-<signatureId>.json \
-  --remote --file /tmp/janos-r2-all/<MAC>-<signatureId>.json
-```
-
-Binarki (`images/<profil>/{bootloader,partition-table,app}.bin`) dokładane są do stagingu jako `releases/<version>/<profil>/` i jadą razem z Pages. Blob secrets na Pages nie leży.
+Uruchom `python3.13 publish_test_release.py` według [`MONSTERRF_TEST_RELEASE.md`](MONSTERRF_TEST_RELEASE.md). Skrypt sprawdza cztery profile, publikuje Pages i aktualizuje wszystkie istniejące rekordy R2. Nowe płytki lub zmiana keystore wymagają pełnego wydania przez `universal_flasher.py build-release` i `import_web_release.py`. Blob secrets na Pages nie leży.
 
 ### Czego nie robić
 
@@ -271,7 +257,7 @@ Python **nie** wysyła `reboot` ani `subghz_status`. Reset po zapisie robi espto
 | Baud zapisu | 460800, sam spadek do 115200 | Monster: 115200, 460800 tylko `--flash-baud 460800` po udanej próbie tablicy. Mugger: 460800 |
 | Odczyt tablicy na Muggerze | pominięty (wiszący FLASH_READ w esptool-js) | normalny `read-flash` esptoola |
 | Reset po zapisie | Monster C5: LP WDT, Mugger: USB-JTAG albo RTS/EN; potem komendy | watchdog (C5) albo hard reset (C6) |
-| Monster po starcie | ponawiaj `get_radio`, `set_radio`, potwierdź `get_radio`, `subghz_status` | `set_radio` + `get_radio` + `subghz_selftest` |
+| Monster po starcie | ponawiaj `get_radio`, `set_radio`, potwierdź `get_radio`, `subghz_status`, `sd_status` | `set_radio` + `get_radio` + `subghz_selftest` |
 | Mugger po starcie | prompt `mugger>`, tylko `subghz_status` | tylko `subghz_selftest` |
 | Warunek sukcesu konsoli | `[SUBGHZ_STATUS] mode=Idle` | selftest i liczba kluczy |
 | Backup / migracja | brak | jest |

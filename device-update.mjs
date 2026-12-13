@@ -327,7 +327,10 @@ async function verifyRunning(port, profile, expectedRadio, timeout = 60000, log 
           Math.min(8000, Math.max(1, statusUntil - Date.now())), statusFrom, true);
         const statusLine = (statusOut.match(/\[SUBGHZ_STATUS\][^\r\n]*/) || [""])[0];
         const mode = statusLine.match(/mode=(\w+)/)?.[1];
-        if (mode === "Idle") return true;
+        if (mode === "Idle") {
+          if (!monster) return true;
+          break;
+        }
         if (!monster) {
           if (mode === "Transmit" && Date.now() < statusUntil) {
             sawMuggerTransmit = true;
@@ -340,6 +343,15 @@ async function verifyRunning(port, profile, expectedRadio, timeout = 60000, log 
         }
         throw new Error("SubGHz status did not report Idle after flash.");
       }
+      const sdFrom = await send("sd_status");
+      const sdOut = await waitFor("SD_", 3000, sdFrom, true);
+      const sdLine = (sdOut.match(/[^\r\n]*\bSD_(?:OK|NONE)\b[^\r\n]*/) || [""])[0];
+      if (/\bSD_OK\b/.test(sdLine)) return true;
+      if (/\bSD_NONE\b/.test(sdLine)) {
+        log("Check failed: SD card reported SD_NONE.");
+        return false;
+      }
+      throw new Error("SD card did not report SD_OK.");
     } catch (error) {
       if (buf.trim()) log("Last UART output: " + buf.slice(-500).trim());
       if (sawMuggerTransmit) {
